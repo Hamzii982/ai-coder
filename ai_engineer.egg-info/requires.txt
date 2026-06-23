@@ -1,3 +1,8 @@
 typer
 langchain-openai
 langchain
+langchain-anthropic
+langchain-google-genai
+langgraph
+rich
+python-dotenv

@@ -4,3 +4,5 @@ langgraph
 dotenv
 
 langchain-openai
+langchain-anthropic
+langchain-google-genai

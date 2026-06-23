@@ -2,37 +2,36 @@ import os
 from langchain_core.tools import tool
 
 @tool
-def list_files(directory: str = ".", max_depth: int = 2):
+def list_files(path: str = ".") -> str:
     """
-    Recursively list all files and directories in the given path up to a max_depth.
-    Helps understand the full project structure at once.
+    List all files and directories in the given path recursively to understand the project structure.
     """
-    exclude_dirs = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build'}
-    result = []
-
-    # Get the base path length to calculate relative depth
-    base_path = os.path.abspath(directory)
-    
     try:
-        for root, dirs, files in os.walk(base_path):
-            # 1. Filter out ignored directories
-            dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        # Resolve to an absolute path based on where the CLI was opened
+        target_dir = os.path.abspath(path)
+        
+        if not os.path.exists(target_dir):
+            return f"Error: The directory path '{path}' (resolved to '{target_dir}') does not exist."
             
-            # 2. Calculate current depth
-            rel_path = os.relpath(root, base_path)
-            depth = 0 if rel_path == "." else rel_path.count(os.sep) + 1
-            
-            if depth > max_depth:
-                continue
+        if not os.path.isdir(target_dir):
+            return f"Error: The path '{path}' is a file, not a directory. Use read_file instead."
 
-            # 3. Format the output with indentation for hierarchy
-            indent = "  " * depth
-            folder_name = os.path.basename(root) if rel_path != "." else directory
-            result.append(f"{indent}📂 {folder_name}/")
+        output = []
+        output.append(f"Directory listing for: {target_dir}\n")
+        
+        # Walk through the directory structures
+        for root, dirs, files in os.walk(target_dir):
+            # Ignore annoying dependency/system folders to save context window space
+            dirs[:] = [d for d in dirs if d not in ['.git', 'node_modules', '__pycache__', '.venv']]
             
-            for file in sorted(files):
-                result.append(f"{indent}  📄 {file}")
+            for file in files:
+                rel_path = os.path.relpath(os.path.join(root, file), target_dir)
+                output.append(f"- {rel_path}")
+                
+        if len(output) == 1:
+            return f"The directory '{target_dir}' is empty."
+            
+        return "\n".join(output)
 
-        return "\n".join(result)
     except Exception as e:
-        return f"Error walking directory: {str(e)}"
+        return f"Error listing files in '{path}': {str(e)}"

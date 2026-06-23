@@ -1,46 +1,156 @@
-import os
-import typer
-from typing import Optional
-from langchain_openai import ChatOpenAI
+import warnings
+# Silence langgraph's pending-deprecation notice about allowed_objects --
+# it's emitted from inside the library itself, not from our code, and
+# there's no public API yet to pass the value it's asking for.
+warnings.filterwarnings("ignore", message=".*allowed_objects.*")
+
+import typer, os
 from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.types import Command
+
+from src.ui.cli import ui
+from src.ui.splash import print_splash
+from src.utils.indexer import generate_repo_map
+from src.utils.info_manager import get_engineer_info_context
+from src.utils.handle_command import handle_command
 from src.agent import agent_app
-# Assuming your 'app' is a LangGraph or LangChain compiled graph
+from importlib.resources import files
+
+from src.utils.model_selection import DEFAULT_MODEL
+
+def load_prompt(name: str, **kwargs) -> str:
+    template = (
+        files("src.prompts")
+        .joinpath(f"{name}.md")
+        .read_text(encoding="utf-8")
+    )
+
+    return template.format(**kwargs)
 
 app = typer.Typer()
 
+THREAD_ID = "cli-session"  # one thread per CLI run; swap for a uuid if you
+                            # want multiple concurrent sessions on disk later
+CONFIG = {"configurable": {"thread_id": THREAD_ID, "model_name": DEFAULT_MODEL}}
+
+
+def run_agent_turn(user_text: str, system_prompt: SystemMessage) -> None:
+    """
+    Streams one full agent turn, handling any number of interrupts along
+    the way (a single turn can hit human_gate more than once if the agent
+    makes multiple tool calls across loop iterations).
+    """
+    
+    inputs = {"messages": [system_prompt, HumanMessage(content=user_text)]}
+
+    while True:
+        printer = None
+        pending_interrupt = None
+
+        for mode, chunk in agent_app.stream(
+            inputs, config=CONFIG, stream_mode=["messages", "updates"]
+        ):
+            if mode == "messages":
+                message_chunk, metadata = chunk
+                
+                # This drops raw ToolMessage, HumanMessage, and SystemMessage payloads from rendering.
+                if message_chunk.__class__.__name__ != "AIMessageChunk":
+                    continue
+                
+                token = getattr(message_chunk, "content", "") or ""
+                # Tool-call deltas arrive with empty .content; skip those,
+                # only stream actual text tokens.
+                if token:
+                    if printer is None:
+                        printer = ui.agent_turn().__enter__()
+                    printer.write(printer.buffer + token)
+
+            elif mode == "updates":
+                if "__interrupt__" in chunk:
+                    pending_interrupt = chunk["__interrupt__"][0]
+                # Tool execution results land here as the "tools" node's
+                # update, e.g. chunk == {"tools": {"messages": [ToolMessage(...)]}}
+                if "tools" in chunk:
+                    for m in chunk["tools"].get("messages", []):
+                        t_name = getattr(m, "name", "tool")
+                        # Don't dump the raw string contents if it's a huge file read!
+                        if t_name in {"read_file", "list_files"}:
+                            ui.console.print(f"[green]✓ Calling tool:[/green] {t_name}")
+                        else:
+                            ui.print_tool_result(t_name, "Operation complete.")
+
+        if printer is not None:
+            printer.finish()
+
+        if pending_interrupt is None:
+            # Turn is fully done -- no more tool calls pending approval.
+            break
+
+        tool_calls = pending_interrupt.value.get("tool_calls", [])
+        approved_all = True
+        for tc in tool_calls:
+            danger = tc["name"] not in {"read_file", "list_files", "search"}
+            if not ui.request_approval(tc["name"], tc.get("args", {}), danger=danger):
+                approved_all = False
+                # Don't break: still show every pending tool call to the
+                # user even if an earlier one was denied, so they see the
+                # full picture of what was queued up.
+
+        resume_value = "approve" if approved_all else "reject"
+        # Re-invoke the stream with Command(resume=...) to continue past
+        # the interrupt. We loop the outer `while True` because resuming
+        # itself returns a fresh stream that may hit another interrupt.
+        inputs = Command(resume=resume_value)
+
+
 @app.command()
-def chat(
-    prompt: str = typer.Argument(..., help="The task you want the agent to perform"),
-    model: str = typer.Option("gpt-4o", "--model", "-m", help="OpenAI model to use")
-):
-    """
-    AI Software Engineer CLI
-    """
-    # 1. Get current working directory to give the agent context
+def chat():
+    """Start an interactive chat session."""
+    ui.print_banner()
+
+    state = {"exit": False}
+    
     cwd = os.getcwd()
+    repo_map = generate_repo_map(cwd)
+    engineer_info = get_engineer_info_context(cwd)
     
-    # 2. Update System Prompt to be aware of the CURRENT directory
-    system_prompt = SystemMessage(content=f"""
-    You are an expert software engineer agent. 
-    Your current working directory is: {cwd}
+    print_splash(
+        cwd=cwd,
+        model_name=CONFIG["configurable"]["model_name"],
+        thread_id=THREAD_ID,
+    )
     
-    Rules:
-    1. EXPLORE: Use list_files and read_file before editing.
-    2. PLAN: Explain your steps first.
-    3. VERIFY: Run tests/linting after edits.
-    4. PRECISE: Exact matches for replace_str.
-    """)
+    # Define our invariant system instructions
+    system_prompt = SystemMessage(
+        content=load_prompt(
+            "software_engineer",
+            cwd=cwd,
+            repo_map=repo_map,
+            engineer_info=engineer_info
+        )
+    )
+    
+    state = {"exit": False}
 
-    user_input = HumanMessage(content=prompt)
+    while True:
+        user_prompt = ui.get_user_input()
 
-    # 3. Invoke the agent
-    typer.echo(f"🚀 Working in: {cwd}...")
-    try:
-        # Note: Ensure your 'app' instance is imported or defined here
-        result = agent_app.invoke({"messages": [system_prompt, user_input]})
-        typer.echo(result["messages"][-1].content)
-    except Exception as e:
-        typer.secho(f"Error: {e}", fg=typer.colors.RED)
+        if user_prompt.startswith("/"):
+            handle_command(typer, user_prompt, state, system_prompt, CONFIG)
+            if state.get("exit"):
+                break
+            continue
+
+        if not user_prompt.strip():
+            continue
+
+        try:
+            run_agent_turn(user_prompt, system_prompt)
+        except Exception as e:
+            ui.print_error(f"An error occurred: {e}")
+
+        ui.print_separator()
+
 
 if __name__ == "__main__":
     app()
