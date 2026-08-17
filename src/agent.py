@@ -5,8 +5,15 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode, tools_condition
 from src.nodes.llm_call import call_model
 from src.nodes.human_gate import human_gate_node
+from src.nodes.sync_todos import sync_todos_node
 from langgraph.checkpoint.memory import InMemorySaver
 from src.tools.tool_list import tool_list
+
+# Define a structured type for your budget dictionary
+class BudgetDict(TypedDict):
+    total_spent: float
+    budget_limit: float
+    accumulated_tokens: int
 
 class AgentState(TypedDict):
     # add_messages means new messages are appended, not overwritten
@@ -14,12 +21,20 @@ class AgentState(TypedDict):
     
     rejected: bool
     
+    todos: list[dict]
+    
+    budget: BudgetDict
+    
 # --- NEW: Router from Agent to either human_gate, tools, or END ---
 def agent_router(state):
     last_message = state["messages"][-1]
     tool_calls = getattr(last_message, "tool_calls", None)
 
     if not tool_calls:
+        return END
+    
+    budget = state.get("budget") or {}
+    if budget.get("total_spent", 0.0) >= budget.get("budget_limit", float("inf")):
         return END
 
     # Define your whitelist of completely automatic, safe tools
@@ -48,6 +63,7 @@ workflow = StateGraph(AgentState)
 
 # 2. Add the Nodes
 workflow.add_node("agent", call_model)
+workflow.add_node("sync_todos", sync_todos_node)
 workflow.add_node("tools", ToolNode(tool_list))
 workflow.add_node("human_gate", human_gate_node)
 
@@ -76,7 +92,8 @@ workflow.add_conditional_edges(
 )
 
 # 4. Loop back from tools to the agent
-workflow.add_edge("tools", "agent")
+workflow.add_edge("tools", "sync_todos")
+workflow.add_edge("sync_todos", "agent")
 
 # 5. Compile with a checkpointer -- REQUIRED for interrupt()/Command(resume=...)
 # to work. Without a checkpointer, the graph has nowhere to persist state

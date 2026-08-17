@@ -1,4 +1,4 @@
-from langchain_core.messages import AIMessage
+from langchain_core.messages import ToolMessage
 from langgraph.types import interrupt
 
 def human_gate_node(state):
@@ -26,10 +26,17 @@ def human_gate_node(state):
     decision = interrupt({"tool_calls": tool_calls})
 
     if decision != "approve":
+        # Create a ToolMessage for EVERY tool call OpenAI tried to make
+        rejection_messages = [
+            ToolMessage(
+                content="Tool execution rejected/cancelled by user.",
+                tool_call_id=tc["id"]
+            )
+            for tc in tool_calls
+        ]
+        
         return {
-            "messages": state["messages"] + [
-                AIMessage(content="User rejected tool execution.")
-            ],
+            "messages": rejection_messages, # LangGraph will append these automatically
             "rejected": True,
         }
 

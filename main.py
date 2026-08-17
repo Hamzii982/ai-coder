@@ -1,9 +1,3 @@
-import warnings
-# Silence langgraph's pending-deprecation notice about allowed_objects --
-# it's emitted from inside the library itself, not from our code, and
-# there's no public API yet to pass the value it's asking for.
-warnings.filterwarnings("ignore", message=".*allowed_objects.*")
-
 import typer, os
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Command
@@ -13,10 +7,11 @@ from src.ui.splash import print_splash
 from src.utils.indexer import generate_repo_map
 from src.utils.info_manager import get_engineer_info_context
 from src.utils.handle_command import handle_command
+from src.ui.render_todos import render_todos
 from src.agent import agent_app
 from importlib.resources import files
 
-from src.utils.model_selection import DEFAULT_MODEL
+from src.utils.model_selection import DEFAULT_MODEL, DEFAULT_BUDGET
 
 def load_prompt(name: str, **kwargs) -> str:
     template = (
@@ -34,14 +29,17 @@ THREAD_ID = "cli-session"  # one thread per CLI run; swap for a uuid if you
 CONFIG = {"configurable": {"thread_id": THREAD_ID, "model_name": DEFAULT_MODEL}}
 
 
-def run_agent_turn(user_text: str, system_prompt: SystemMessage) -> None:
+def run_agent_turn(user_text: str, system_prompt: SystemMessage, current_budget: dict) -> None:
     """
     Streams one full agent turn, handling any number of interrupts along
     the way (a single turn can hit human_gate more than once if the agent
     makes multiple tool calls across loop iterations).
     """
     
-    inputs = {"messages": [system_prompt, HumanMessage(content=user_text)]}
+    inputs = {
+        "messages": [system_prompt, HumanMessage(content=user_text)],
+        "budget": current_budget
+    }
 
     while True:
         printer = None
@@ -84,6 +82,8 @@ def run_agent_turn(user_text: str, system_prompt: SystemMessage) -> None:
 
         if pending_interrupt is None:
             # Turn is fully done -- no more tool calls pending approval.
+            current_state = agent_app.get_state(CONFIG)
+            render_todos(current_state.values.get("todos", []))
             break
 
         tool_calls = pending_interrupt.value.get("tool_calls", [])
@@ -134,6 +134,15 @@ def chat():
 
     while True:
         user_prompt = ui.get_user_input()
+        
+        # 1. Get the current budget from the graph before starting the turn
+        current_snapshot = agent_app.get_state(CONFIG)
+        current_budget = current_snapshot.values.get("budget") or dict(DEFAULT_BUDGET)
+        
+        # 2. Block inputs right here if the graph states you're over budget
+        if current_budget["total_spent"] >= current_budget["budget_limit"]:
+            print("⚠️ Budget exceeded! Use /budget to increase it.")
+            continue
 
         if user_prompt.startswith("/"):
             handle_command(typer, user_prompt, state, system_prompt, CONFIG)
@@ -145,7 +154,7 @@ def chat():
             continue
 
         try:
-            run_agent_turn(user_prompt, system_prompt)
+            run_agent_turn(user_prompt, system_prompt, current_budget)
         except Exception as e:
             ui.print_error(f"An error occurred: {e}")
 

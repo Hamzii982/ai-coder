@@ -87,7 +87,7 @@ class CLIUI:
         
         # --- NEW VISUALIZATION LOGIC ---
         # Intercept tools that modify code files
-        if tool in {"write_file", "patch_file", "edit_file", "replace_str", "edit_file_lines"}:
+        if tool in {"edit_file", "create_file"}:
             filepath = args.get("path") or args.get("filename") or args.get("filepath")
             new_content = args.get("content") or args.get("code")
             
@@ -106,6 +106,11 @@ class CLIUI:
                     if start and end:
                         lines[start-1:end] = [repl]
                     new_content = "\n".join(lines)
+                    
+                elif tool == "edit_file":
+                    old_text = args.get("old_text", "")
+                    new_text = args.get("new_text", "")
+                    new_content = old_content.replace(old_text, new_text)
                 else:
                     new_content = args.get("content") or args.get("code") or ""
 

@@ -39,7 +39,7 @@ def print_splash(
     console.print(Align.center(logo))
 
     title = Text(
-        "AI Software Engineer CLI",
+        "AI Engineer CLI",
         style="bold white"
     )
 
